@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+###############################################################################
+# Linux Network Flap Deep-Dive Collector
+#
+# Focus areas:
+#  1. Physical NIC/link: carrier, speed/duplex, driver/firmware, RX/TX counters
+#  2. Bonding: mode, active slave, MII status, slave link state
+#  3. Switch-path clues: link transitions, carrier changes, MAC/ARP neighbour
+#     state, interface counters (switch-port logs must be collected separately)
+#  4. TCP/IP: retransmissions, resets, socket summary, protocol counters
+#  5. Gateway: route, neighbour state, optional timestamped ping test
+#  6. CPU/interrupts: softnet counters, /proc/interrupts, SAR CPU/load
+#  7. Historical evidence: SAR and journal/syslog for the specified time window
+#
+# Supported: RHEL / Oracle Linux / Rocky / AlmaLinux / Ubuntu (best effort)
+# Run as root/sudo for best results. Read-only; does not change network config.
+#
+# Usage:
+#   sudo bash network_flap_deepdive.sh
+#   sudo bash network_flap_deepdive.sh 2026-12-10 14:00 14:15
+#
+# Optional environment:
+#   IFACE=ens192                 Collect detailed data for one interface
+#   GATEWAY=192.0.2.1            Ping gateway during live collection
+#   PING_COUNT=60                Number of one-second pings
+#   PING_INTERVAL=1              Ping interval in seconds
+#   LIVE_SECONDS=30              Duration of before/after counter sampling
+#   OUT_BASE=/var/tmp            Output parent directory
+#
+# Note: historical switch-port counters, switch logs, and upstream firewall
+# logs cannot be read from a Linux host unless separate network-device access
+# and credentials are configured. This script records host-side evidence to
+# correlate with those external logs.
+###############################################################################
+
+set -u
+umask 077
+
+DATE_ARG="${1:-$(date +%F)}"
+START_ARG="${2:-00:00:00}"
+END_ARG="${3:-23:59:59}"
+IFACE="${IFACE:-}"
+GATEWAY="${GATEWAY:-}"
+PING_COUNT="${PING_COUNT:-60}"
+PING_INTERVAL="${PING_INTERVAL:-1}"
+LIVE_SECONDS="${LIVE_SECONDS:-30}"
+OUT_BASE="${OUT_BASE:-/var/tmp}"
+
+HOST="$(hostname -s 2>/dev/null || echo unknown-host)"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+OUT="${OUT_BASE%/}/${HOST}_Network_DeepDive_${STAMP}"
+ARCHIVE="${OUT}.tar.gz"
+
+mkdir -p "$OUT" || { echo "Cannot create $OUT" >&2; exit 1; }
+exec > >(tee -a "$OUT/collection.log") 2>&1
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section() {
+    printf '\n\n====================================================================\n'
+    printf ' %s\n' "$*"
+    printf '====================================================================\n'
+}
+
+run() {
+    local label="$1"; shift
+    section "$label"
+    if [[ $# -gt 0 ]] && have "$1"; then
+        "$@" 2>&1 || echo "[INFO] Command returned non-zero: $*"
+    else
+        echo "[INFO] Command unavailable: ${1:-unknown}"
+    fi
+}
+
+if ! date -d "$DATE_ARG" +%F >/dev/null 2>&1; then
+    echo "Invalid date '$DATE_ARG'; use YYYY-MM-DD."
+    exit 2
+fi
+DATE_ARG="$(date -d "$DATE_ARG" +%F)"
+[[ "$START_ARG" == *:* ]] || START_ARG="${START_ARG}:00"
+[[ "$END_ARG" == *:* ]] || END_ARG="${END_ARG}:00"
+JOURNAL_START="${DATE_ARG} ${START_ARG}"
+JOURNAL_END="${DATE_ARG} ${END_ARG}"
+DAY="$(date -d "$DATE_ARG" +%d)"
+
+echo "Started: $(date -Is)"
+echo "Host: $HOST | Incident window: $JOURNAL_START -> $JOURNAL_END"
+echo "Interface filter: ${IFACE:-all interfaces}"
+echo "Gateway test target: ${GATEWAY:-not configured}"
+echo "Output: $OUT"
+echo "Effective user: $(id)"
+
+###############################################################################
+# 0. Host identity, time and health
+###############################################################################
+run "HOST / OS / KERNEL" bash -c '
+hostname -f 2>/dev/null || hostname
+cat /etc/os-release 2>/dev/null
+uname -a
+'
+run "TIME AND CLOCK SYNCHRONIZATION" timedatectl status
+run "UPTIME / LOAD" uptime
+run "CPU" lscpu
+run "MEMORY" free -h
+run "FILESYSTEM CAPACITY" df -hT
+
+###############################################################################
+# 1. Physical NIC and link health
+###############################################################################
+section "INTERFACE SUMMARY"
+ip -br link 2>&1 || true
+ip -br address 2>&1 || true
+ip -s -s link 2>&1 || true
+
+section "INTERFACE SYSFS STATE"
+for p in /sys/class/net/*; do
+    [[ -e "$p" ]] || continue
+    dev="$(basename "$p")"
+    [[ "$dev" == "lo" ]] && continue
+    [[ -n "$IFACE" && "$dev" != "$IFACE" ]] && continue
+    echo "--- $dev ---"
+    for f in operstate carrier carrier_changes speed duplex mtu address ifindex; do
+        [[ -r "$p/$f" ]] && printf '%-18s %s\n' "$f" "$(cat "$p/$f" 2>/dev/null)"
+    done
+done
+
+section "ETHTOOL LINK / DRIVER / FIRMWARE / STATISTICS"
+if have ethtool; then
+    for p in /sys/class/net/*; do
+        [[ -e "$p" ]] || continue
+        dev="$(basename "$p")"
+        [[ "$dev" == "lo" ]] && continue
+        [[ -n "$IFACE" && "$dev" != "$IFACE" ]] && continue
+        echo
+        echo "################ $dev ################"
+        echo "### ethtool link"
+        ethtool "$dev" 2>&1 || true
+        echo "### driver and firmware"
+        ethtool -i "$dev" 2>&1 || true
+        echo "### driver statistics"
+        ethtool -S "$dev" 2>&1 || true
+    done
+else
+    echo "ethtool is not installed. Install package 'ethtool' for detailed NIC counters."
+fi
+
+###############################################################################
+# 2. Bonding health
+###############################################################################
+section "BONDING CONFIGURATION AND SLAVE STATUS"
+if compgen -G "/proc/net/bonding/*" >/dev/null; then
+    for f in /proc/net/bonding/*; do
+        echo "### $f"
+        cat "$f" 2>&1
+    done
+else
+    echo "No bonding devices found under /proc/net/bonding."
+fi
+
+section "BOND / VLAN / TEAM DEVICE RELATIONSHIPS"
+ip -d link show 2>&1 || true
+if have nmcli; then
+    nmcli -f DEVICE,TYPE,STATE,CONNECTION device status 2>&1 || true
+    nmcli connection show 2>&1 || true
+fi
+
+###############################################################################
+# 3. Switch-path clues available from the host
+###############################################################################
+section "ROUTES / DEFAULT GATEWAY / POLICY RULES"
+ip route show table all 2>&1 || true
+ip rule show 2>&1 || true
+
+section "NEIGHBOUR / ARP STATE"
+ip neigh show 2>&1 || true
+ip -s neigh show 2>&1 || true
+
+section "LINK CHANGE COUNTERS"
+for p in /sys/class/net/*; do
+    [[ -e "$p" ]] || continue
+    dev="$(basename "$p")"
+    [[ "$dev" == "lo" ]] && continue
+    [[ -n "$IFACE" && "$dev" != "$IFACE" ]] && continue
+    echo "$dev carrier_changes=$(cat "$p/carrier_changes" 2>/dev/null || echo unavailable)"
+done
+
+###############################################################################
+# 4. TCP/IP and protocol health
+###############################################################################
+run "SOCKET SUMMARY" ss -s
+run "TCP SOCKET DETAILS" ss -antoi
+run "TCP / IP EXTENDED COUNTERS" nstat -az
+run "PROC NET NETSTAT" cat /proc/net/netstat
+run "PROC NET SNMP" cat /proc/net/snmp
+run "PROC NET SNMP6" cat /proc/net/snmp6
+run "IP FRAGMENT / ROUTE COUNTERS" cat /proc/net/netstat
+
+###############################################################################
+# 5. Gateway reachability test (optional, explicitly configured)
+###############################################################################
+if [[ -n "$GATEWAY" ]]; then
+    section "TIMESTAMPED GATEWAY PING: $GATEWAY"
+    if have ping; then
+        echo "Target=$GATEWAY Count=$PING_COUNT Interval=${PING_INTERVAL}s"
+        ping -n -D -i "$PING_INTERVAL" -c "$PING_COUNT" "$GATEWAY" 2>&1 || true
+    else
+        echo "ping is not installed."
+    fi
+else
+    echo "GATEWAY not set; skipping active ping. Set GATEWAY=x.x.x.x to enable."
+fi
+
+###############################################################################
+# 6. CPU, interrupts, softnet and SAR system context
+###############################################################################
+run "INTERRUPT DISTRIBUTION" cat /proc/interrupts
+run "SOFTNET STATISTICS" cat /proc/net/softnet_stat
+run "SOFTIRQ COUNTERS" cat /proc/softirqs
+run "CPU STATISTICS" mpstat -P ALL 1 5
+run "VMSTAT SNAPSHOT" vmstat 1 5
+
+###############################################################################
+# 7. SAR historical evidence for the requested incident window
+###############################################################################
+section "SAR HISTORICAL REPORTS"
+SAR_FILE=""
+for f in "/var/log/sa/sa${DAY}" "/var/log/sysstat/sa${DAY}" \
+         "/var/log/sa/sa${DAY}.gz" "/var/log/sysstat/sa${DAY}.gz"; do
+    if [[ -r "$f" ]]; then SAR_FILE="$f"; break; fi
+done
+
+if [[ -n "$SAR_FILE" ]] && have sar; then
+    if [[ "$SAR_FILE" == *.gz ]]; then
+        SAR_WORK="$OUT/sa${DAY}.data"
+        if gzip -dc "$SAR_FILE" > "$SAR_WORK"; then SAR_FILE="$SAR_WORK"; else SAR_FILE=""; fi
+    fi
+    if [[ -n "$SAR_FILE" ]]; then
+        sar -n DEV,EDEV,TCP,ETCP -f "$SAR_FILE" -s "$START_ARG" -e "$END_ARG" \
+            > "$OUT/sar_network.txt" 2>&1 || true
+        sar -u ALL -f "$SAR_FILE" -s "$START_ARG" -e "$END_ARG" \
+            > "$OUT/sar_cpu.txt" 2>&1 || true
+        sar -r ALL -f "$SAR_FILE" -s "$START_ARG" -e "$END_ARG" \
+            > "$OUT/sar_memory.txt" 2>&1 || true
+        sar -q ALL -f "$SAR_FILE" -s "$START_ARG" -e "$END_ARG" \
+            > "$OUT/sar_load.txt" 2>&1 || true
+        sar -I SUM -f "$SAR_FILE" -s "$START_ARG" -e "$END_ARG" \
+            > "$OUT/sar_interrupts.txt" 2>&1 || true
+        for f in "$OUT"/sar_*.txt; do
+            echo
+            echo "### $(basename "$f")"
+            cat "$f"
+        done
+    fi
+else
+    echo "SAR file or sar command not available for $DATE_ARG."
+    echo "Check sysstat package, collection service, and retention."
+    ls -l /var/log/sa/sa* /var/log/sysstat/sa* 2>/dev/null || true
+fi
+
+###############################################################################
+# 8. Kernel and system logs for incident window
+###############################################################################
+if have journalctl; then
+    journalctl -k --since "$JOURNAL_START" --until "$JOURNAL_END" \
+        --no-pager -o short-iso > "$OUT/kernel_journal_window.txt" 2>&1 || true
+    journalctl --since "$JOURNAL_START" --until "$JOURNAL_END" \
+        --no-pager -o short-iso > "$OUT/system_journal_window.txt" 2>&1 || true
+
+    section "FILTERED NETWORK EVENTS IN INCIDENT WINDOW"
+    grep -Ei 'link.*(down|up)|carrier|NIC|network|bond|mlx|reset|timeout|transmit|receive|drop|watchdog|firmware|NETDEV WATCHDOG|renamed|failed|unreachable' \
+        "$OUT/kernel_journal_window.txt" "$OUT/system_journal_window.txt" 2>/dev/null || true
+else
+    echo "journalctl unavailable."
+fi
+
+section "TRADITIONAL LOG FILE MATCHES"
+for f in /var/log/messages /var/log/syslog /var/log/kern.log; do
+    if [[ -r "$f" ]]; then
+        echo "### $f"
+        grep -Ei 'link.*(down|up)|carrier|network|bond|NIC|mlx|reset|drop|timeout|watchdog|firmware|unreachable' \
+            "$f" | tail -n 2000 || true
+    fi
+done
+
+###############################################################################
+# 9. Before/after counter sampling to detect changes during collection
+###############################################################################
+section "LIVE COUNTER SAMPLING"
+snapshot_counters() {
+    local dest="$1"
+    {
+        echo "Timestamp: $(date -Is)"
+        echo "### ip -s -s link"
+        ip -s -s link 2>&1
+        echo "### nstat -az"
+        nstat -az 2>&1
+        echo "### softnet_stat"
+        cat /proc/net/softnet_stat 2>&1
+        echo "### carrier_changes"
+        for p in /sys/class/net/*; do
+            [[ -e "$p" ]] || continue
+            dev="$(basename "$p")"
+            [[ "$dev" == "lo" ]] && continue
+            [[ -n "$IFACE" && "$dev" != "$IFACE" ]] && continue
+            printf '%s ' "$dev"
+            cat "$p/carrier_changes" 2>/dev/null || echo unavailable
+        done
+    } > "$dest"
+}
+snapshot_counters "$OUT/counters_before.txt"
+if [[ "$LIVE_SECONDS" =~ ^[0-9]+$ ]] && (( LIVE_SECONDS > 0 )); then
+    echo "Waiting ${LIVE_SECONDS}s before second counter snapshot..."
+    sleep "$LIVE_SECONDS"
+fi
+snapshot_counters "$OUT/counters_after.txt"
+
+###############################################################################
+# 10. Service / package information
+###############################################################################
+run "NETWORKMANAGER SERVICE" systemctl status NetworkManager --no-pager
+run "SYSTEMD-NETWORKD SERVICE" systemctl status systemd-networkd --no-pager
+run "SYSSTAT SERVICE" systemctl status sysstat --no-pager
+run "SYSSTAT VERSION" sar -V
+run "ETHTOOL VERSION" ethtool --version
+run "DNS CONFIGURATION" cat /etc/resolv.conf
+if have resolvectl; then run "RESOLVED STATUS" resolvectl status; fi
+if have systemctl; then
+    run "SYSCTL NETWORK SETTINGS" sysctl net.ipv4.conf.all.rp_filter net.ipv4.tcp_retries2 net.ipv4.tcp_syn_retries
+fi
+
+###############################################################################
+# 11. RCA guide and external evidence checklist
+###############################################################################
+cat > "$OUT/RCA_README.txt" <<'README'
+NETWORK FLAP DEEP-DIVE - REVIEW GUIDE
+
+Start with:
+  1. sar_network.txt
+  2. kernel_journal_window.txt
+  3. system_journal_window.txt
+  4. NIC ethtool output in collection.log
+  5. /proc/net/bonding details in collection.log
+  6. counters_before.txt and counters_after.txt
+  7. sar_cpu.txt, sar_load.txt, sar_interrupts.txt
+  8. Timestamped gateway ping output, if GATEWAY was configured
+
+Interpretation clues:
+  - carrier_changes increments or link state changes: investigate NIC, cable,
+    transceiver, switch port, driver, firmware, or upstream physical path.
+  - RX CRC/frame/FCS errors: often physical-layer, cable/transceiver, or
+    switch-port signal issue; validate with switch counters.
+  - RX missed/no-buffer/overrun or softnet drops: investigate host receive
+    processing, ring buffers, CPU/softirq pressure, and driver counters.
+  - TX timeout / NETDEV WATCHDOG / driver reset: investigate NIC driver,
+    firmware, PCIe, queue, and switch path.
+  - bond slave MII status down or active slave changes: correlate bonding
+    events with switch LACP/port-channel logs and peer configuration.
+  - TCP retransmits / resets: indicate transport problems but do not alone
+    prove packet loss; correlate with interface, route, and peer evidence.
+  - gateway ping loss with stable NIC: investigate VLAN, switch, gateway,
+    firewall, routing, and upstream path.
+  - CPU saturation, high softirq, or softnet drops: investigate host load and
+    interrupt distribution as possible contributors.
+
+Switch-side evidence to request from the network team:
+  - switch port link up/down event timestamps
+  - interface input/output errors, CRC, discards, pause frames
+  - speed/duplex and transceiver diagnostics
+  - LACP/port-channel member and state changes
+  - VLAN/trunk allowed VLAN and spanning-tree events
+  - MAC address-table moves/flaps for the server NIC MACs
+  - gateway SVI/interface counters and logs
+
+Cautions:
+  - Host-side script cannot retrieve switch logs/counters without authorized
+    switch access. Do not infer switch failure from host counters alone.
+  - SAR detail depends on the sysstat sampling interval and retention.
+  - Current counters are cumulative; compare snapshots and correlate timestamps.
+  - Review/redact IPs, MACs, hostnames, routes, and internal logs before sharing.
+README
+
+###############################################################################
+# Archive
+###############################################################################
+section "FINAL OUTPUT"
+echo "Completed: $(date -Is)"
+echo "Directory: $OUT"
+tar -czf "$ARCHIVE" -C "$OUT_BASE" "$(basename "$OUT")"
+if [[ -s "$ARCHIVE" ]]; then
+    chmod 600 "$ARCHIVE"
+    echo "Archive: $ARCHIVE"
+    ls -lh "$ARCHIVE"
+else
+    echo "ERROR: Archive creation failed."
+    exit 3
+fi
+echo "Review first: $OUT/RCA_README.txt"
